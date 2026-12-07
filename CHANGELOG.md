@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.4-beta.1 - 2026-12-07
+
+- Updated the personal fork to Paseo 0.19.3. You can switch providers within a conversation, and queued messages survive a daemon restart.
+- Antigravity now sends recognized issue cards as text through ACP. Open Usage and select Refresh to check Antigravity quotas.
+- Worktrees and Codex retain the selected workspace subdirectory. The Android download is an ARM64-only APK.
+
 ## 0.19.3 - 2026-12-06
 
 ### Fixed
