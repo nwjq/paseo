@@ -1,12 +1,10 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { createAntigravityProvider } from "./server/provider.js";
 import { Usage } from "./server/usage.js";
+import { createAntigravityProvider } from "./server/provider.js";
 
-export default function contribute(
-  server: Pick<PluginServerContext, "registerProvider" | "registerUsageSource">,
-) {
+export default function contribute(server: PluginServerContext) {
   const usage = new Usage();
   server.registerUsageSource(usage.registration());
-  server.registerProvider(createAntigravityProvider(usage));
+  server.registerProvider(createAntigravityProvider());
   return () => {};
 }

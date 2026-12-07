@@ -5,6 +5,7 @@ import type { WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
 
 import {
   normalizeWorkspaceDescriptor,
+  selectAgentLoadingWait,
   selectAgentSentMessages,
   selectAgentTurnPresentation,
   selectAgentTimelineState,
@@ -311,6 +312,44 @@ describe("agent timeline state", () => {
       phase: "idle",
       cancellationRequestId: null,
     });
+  });
+});
+
+describe("what a loading agent pane waits on", () => {
+  const session = () => useSessionStore.getState().sessions["test-server"];
+  const wait = (agentId = "agent-1") => selectAgentLoadingWait(session(), agentId);
+
+  it("waits on the cache for an agent until the cached directory is read", () => {
+    initializeTestSession();
+
+    expect(wait()).toEqual({ waitingFor: "agent", source: "cache" });
+  });
+
+  it("waits on the host for an agent the cached directory did not have", () => {
+    initializeTestSession();
+    useSessionStore.getState().markCachedDirectoryRestored("test-server");
+
+    expect(wait()).toEqual({ waitingFor: "agent", source: "host" });
+  });
+
+  it("waits on the history cache for a cached agent once the directory is read", () => {
+    initializeTestSession();
+    useSessionStore
+      .getState()
+      .setAgents("test-server", new Map([["agent-1", createTestAgent("agent-1")]]));
+    useSessionStore.getState().markCachedDirectoryRestored("test-server");
+
+    expect(wait()).toEqual({ waitingFor: "history", source: "cache" });
+  });
+
+  it("waits on the host for history the cache did not have", () => {
+    initializeTestSession();
+    useSessionStore
+      .getState()
+      .setAgents("test-server", new Map([["agent-1", createTestAgent("agent-1")]]));
+    useSessionStore.getState().markCachedTimelineRestored("test-server", "agent-1");
+
+    expect(wait()).toEqual({ waitingFor: "history", source: "host" });
   });
 });
 
@@ -847,5 +886,37 @@ describe("removeWorkspace", () => {
     expect(after.sessions).toBe(before.sessions);
     expect(after.session).toBe(before.session);
     expect(after.workspaces).toBe(before.workspaces);
+  });
+});
+
+describe("setAgentOverlay", () => {
+  it("rolls back cleanly when an overlaid agent moves from agentDetails to agents mid-write", () => {
+    const store = useSessionStore.getState();
+    initializeTestSession();
+    const initial = { ...createTestAgent("agent-1"), thinkingOptionId: "low" };
+    store.setAgentDetails("test-server", new Map([["agent-1", initial]]));
+
+    // User edits thinking while the agent is only in agentDetails.
+    store.setAgentOverlay("test-server", "agent-1", (agent) => ({
+      ...agent,
+      thinkingOptionId: "high",
+    }));
+    expect(
+      useSessionStore.getState().sessions["test-server"]?.agentDetails.get("agent-1")
+        ?.thinkingOptionId,
+    ).toBe("high");
+
+    // Directory accept promotes the agent into `agents`, then clears `agentDetails`.
+    store.setAgents("test-server", new Map([["agent-1", initial]]));
+    store.setAgentDetails("test-server", new Map());
+    expect(
+      useSessionStore.getState().sessions["test-server"]?.agents.get("agent-1")?.thinkingOptionId,
+    ).toBe("high");
+
+    // Write fails -> clearing the overlay rolls `agents` back to the daemon value ("low").
+    store.setAgentOverlay("test-server", "agent-1", null);
+    expect(
+      useSessionStore.getState().sessions["test-server"]?.agents.get("agent-1")?.thinkingOptionId,
+    ).toBe("low");
   });
 });

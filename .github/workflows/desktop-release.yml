@@ -46,9 +46,9 @@ on:
           - auto
           - self-use
       rollout_hours:
-        description: "Linear rollout duration in hours. Use 0 for instant rollout."
+        description: "Rollout duration in hours: a 5% canary hold, then a ramp to 100%. Use 0 to admit everyone at once."
         required: false
-        default: "36"
+        default: "18"
         type: string
 
 concurrency:
@@ -60,7 +60,7 @@ env:
   CHECKOUT_REF: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.checkout_ref || github.ref_name) || github.ref_name }}
   SHOULD_PUBLISH: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.publish != 'false' }}
   MAC_SIGNING_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.mac_signing || 'auto' }}
-  ROLLOUT_HOURS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.rollout_hours || '36' }}
+  ROLLOUT_HOURS: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.rollout_hours || '18' }}
   DESKTOP_PACKAGE_PATH: "packages/desktop"
 
 jobs:
@@ -105,6 +105,7 @@ jobs:
   publish-macos:
     needs: [create-release]
     if: ${{ always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') && ((github.event_name == 'workflow_dispatch' && (github.event.inputs.platform == 'all' || github.event.inputs.platform == 'macos')) || (github.event_name == 'push' && (startsWith(github.ref_name, 'v') || startsWith(github.ref_name, 'desktop-v') || startsWith(github.ref_name, 'desktop-macos-v')))) }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -118,6 +119,8 @@ jobs:
     permissions:
       contents: write
       packages: read
+      id-token: write
+      attestations: write
     runs-on: ${{ matrix.runner }}
 
     steps:
@@ -129,6 +132,15 @@ jobs:
       - name: Resolve release metadata
         shell: bash
         run: node scripts/emit-release-env.mjs --source-tag "$SOURCE_TAG" >> "$GITHUB_ENV"
+
+      - name: Verify attestation source
+        if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
+        shell: bash
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "$(git rev-parse "refs/tags/${SOURCE_TAG#refs/tags/}^{commit}")" != "$GITHUB_SHA" ]]; then
+            echo "::error::Run this workflow from the checked-out release ref so provenance names the built commit."
+            exit 1
+          fi
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -222,33 +234,11 @@ jobs:
         run: |
           set -euo pipefail
           export PASEO_REAL_XCRUN="$(command -v xcrun)"
-          stapler_bin="$(mktemp -d)"
-          trap 'rm -rf "$stapler_bin"' EXIT
-          cat > "$stapler_bin/xcrun" <<'STAPLER'
-          #!/bin/bash
-          if [[ "${1:-}" != stapler || "${2:-}" != staple ]]; then
-            exec "$PASEO_REAL_XCRUN" "$@"
-          fi
-          output="$(mktemp)"
-          trap 'rm -f "$output"' EXIT
-          for attempt in 1 2 3 4; do
-            if "$PASEO_REAL_XCRUN" "$@" >"$output" 2>&1; then
-              cat "$output"
-              exit 0
-            else
-              status=$?
-            fi
-            cat "$output"
-            if [[ "$status" != 68 || "$attempt" == 4 ]] ||
-              ! grep -Fq 'NSURLErrorDomain Code=-1005' "$output"; then
-              exit "$status"
-            fi
-            echo "::warning::Apple staple connection lost; retrying the same signed app ($attempt/4)" >&2
-            sleep 30
-          done
-          STAPLER
-          chmod +x "$stapler_bin/xcrun"
-          export PATH="$stapler_bin:$PATH"
+          xcrun_bin="$(mktemp -d)"
+          trap 'rm -rf "$xcrun_bin"' EXIT
+          cp scripts/macos-xcrun-retry.sh "$xcrun_bin/xcrun"
+          chmod +x "$xcrun_bin/xcrun"
+          export PATH="$xcrun_bin:$PATH"
           build_args=(-- --publish never --mac --${{ matrix.electron_arch }})
           build_args+=("-c.publish.releaseType=$RELEASE_TYPE")
           build_args+=("-c.publish.channel=$RELEASE_CHANNEL")
@@ -264,13 +254,17 @@ jobs:
           npm run build:desktop "${build_args[@]}"
 
       - name: Upload packaged smoke diagnostics
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: desktop-smoke-macos-${{ matrix.electron_arch }}
           path: ${{ runner.temp }}/desktop-smoke
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Generate desktop checksums
+        if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
+        run: node scripts/release-checksums.mjs "${{ env.DESKTOP_PACKAGE_PATH }}/release" "SHA256SUMS-desktop-macos-${{ matrix.electron_arch }}.txt"
 
       - name: Upload desktop artifacts to release
         if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
@@ -282,6 +276,19 @@ jobs:
           release_dir="${DESKTOP_PACKAGE_PATH}/release"
           release_lookup="$(node scripts/github-release.mjs --repo "${{ github.repository }}" --tag "$RELEASE_TAG")"
           node scripts/upload-release-assets.mjs "$release_lookup" "$release_dir" "${{ github.repository }}"
+
+      - name: Attest desktop binaries
+        if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.dmg
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.zip
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.exe
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.AppImage
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.deb
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.rpm
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.tar.gz
 
       - name: Upload desktop artifacts to workflow
         if: env.SHOULD_PUBLISH != 'true'
@@ -305,6 +312,8 @@ jobs:
     permissions:
       contents: write
       packages: read
+      id-token: write
+      attestations: write
     runs-on: ubuntu-22.04
 
     steps:
@@ -316,6 +325,15 @@ jobs:
       - name: Resolve release metadata
         shell: bash
         run: node scripts/emit-release-env.mjs --source-tag "$SOURCE_TAG" >> "$GITHUB_ENV"
+
+      - name: Verify attestation source
+        if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
+        shell: bash
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "$(git rev-parse "refs/tags/${SOURCE_TAG#refs/tags/}^{commit}")" != "$GITHUB_SHA" ]]; then
+            echo "::error::Run this workflow from the checked-out release ref so provenance names the built commit."
+            exit 1
+          fi
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -375,6 +393,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Generate desktop checksums
+        if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
+        run: node scripts/release-checksums.mjs "${{ env.DESKTOP_PACKAGE_PATH }}/release" "SHA256SUMS-desktop-linux.txt"
+
       - name: Upload desktop artifacts to release
         if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
         env:
@@ -385,6 +407,19 @@ jobs:
           release_dir="${DESKTOP_PACKAGE_PATH}/release"
           release_lookup="$(node scripts/github-release.mjs --repo "${{ github.repository }}" --tag "$RELEASE_TAG")"
           node scripts/upload-release-assets.mjs "$release_lookup" "$release_dir" "${{ github.repository }}"
+
+      - name: Attest desktop binaries
+        if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.dmg
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.zip
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.exe
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.AppImage
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.deb
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.rpm
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.tar.gz
 
       - name: Upload desktop artifacts to workflow
         if: env.SHOULD_PUBLISH != 'true'
@@ -408,6 +443,8 @@ jobs:
     permissions:
       contents: write
       packages: read
+      id-token: write
+      attestations: write
     runs-on: windows-latest
 
     steps:
@@ -419,6 +456,15 @@ jobs:
       - name: Resolve release metadata
         shell: bash
         run: node scripts/emit-release-env.mjs --source-tag "$SOURCE_TAG" >> "$GITHUB_ENV"
+
+      - name: Verify attestation source
+        if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
+        shell: bash
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "$(git rev-parse "refs/tags/${SOURCE_TAG#refs/tags/}^{commit}")" != "$GITHUB_SHA" ]]; then
+            echo "::error::Run this workflow from the checked-out release ref so provenance names the built commit."
+            exit 1
+          fi
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -475,6 +521,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Generate desktop checksums
+        if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
+        run: node scripts/release-checksums.mjs "${{ env.DESKTOP_PACKAGE_PATH }}/release" "SHA256SUMS-desktop-windows.txt"
+
       - name: Upload desktop artifacts to release
         if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
         env:
@@ -485,6 +535,19 @@ jobs:
           release_dir="${DESKTOP_PACKAGE_PATH}/release"
           release_lookup="$(node scripts/github-release.mjs --repo "${{ github.repository }}" --tag "$RELEASE_TAG")"
           node scripts/upload-release-assets.mjs "$release_lookup" "$release_dir" "${{ github.repository }}"
+
+      - name: Attest desktop binaries
+        if: env.SHOULD_PUBLISH == 'true' && env.IS_SMOKE_TAG != 'true'
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.dmg
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.zip
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.exe
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.AppImage
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.deb
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.rpm
+            ${{ env.DESKTOP_PACKAGE_PATH }}/release/*.tar.gz
 
       - name: Upload desktop artifacts to workflow
         if: env.SHOULD_PUBLISH != 'true'
@@ -520,10 +583,20 @@ jobs:
             package-lock.json
             scripts
           ref: ${{ env.CHECKOUT_REF }}
+          fetch-depth: 0
 
       - name: Resolve release tag
         shell: bash
         run: node scripts/emit-release-env.mjs --source-tag "$SOURCE_TAG" >> "$GITHUB_ENV"
+
+      - name: Verify release source
+        if: env.IS_SMOKE_TAG != 'true'
+        shell: bash
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "$(git rev-parse "refs/tags/${SOURCE_TAG#refs/tags/}^{commit}")" != "$GITHUB_SHA" ]]; then
+            echo "::error::Run this workflow from the release tag so provenance names the built commit."
+            exit 1
+          fi
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -567,6 +640,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p release-manifests
           cd release-manifests
           manifests_dir="$PWD/final"
           mkdir -p "$manifests_dir"
