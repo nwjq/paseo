@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
+import { commandCodeUsage } from "./server/usage.js";
 
 export default function contribute(server: PluginServerContext) {
   server.registerProvider({
@@ -14,5 +15,6 @@ export default function contribute(server: PluginServerContext) {
     docsUrl: "https://commandcode.ai/docs/acp",
     installation: { installUrl: "https://commandcode.ai/docs" },
   });
+  server.registerUsageSource(commandCodeUsage());
   return () => {};
 }
