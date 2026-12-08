@@ -1,0 +1,1 @@
+{ "id": "command-code-provider", "requirements": { "paseo": ">=0.19.3" } }
