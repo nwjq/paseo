@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.19.4-beta.1 - 2026-12-07
+## 0.19.4-beta.2 - 2026-12-08
 
+- Start an agent with the built-in Command Code provider after signing in to the CLI on your host. Choose a model and permission mode in Paseo, then open Usage in the chat to see the account’s 5-hour and weekly limits and remaining credits.
 - Updated the personal fork to Paseo 0.19.3. You can switch providers within a conversation, and queued messages survive a daemon restart.
 - Antigravity now sends recognized issue cards as text through ACP. Open Usage and select Refresh to check Antigravity quotas.
 - Worktrees and Codex retain the selected workspace subdirectory. The Android download is an ARM64-only APK.
